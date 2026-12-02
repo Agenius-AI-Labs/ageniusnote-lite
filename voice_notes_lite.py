@@ -28,10 +28,14 @@ import numpy as np  # noqa: E402
 import sounddevice as sd  # noqa: E402
 import soundfile as sf  # noqa: E402
 
-from PySide6.QtCore import Qt, QObject, QThread, Signal  # noqa: E402
+from PySide6.QtCore import Qt, QObject, QSettings, QThread, Signal  # noqa: E402
 from PySide6.QtGui import QGuiApplication, QIcon, QKeySequence, QShortcut  # noqa: E402
 from PySide6.QtWidgets import (  # noqa: E402
     QApplication,
+    QComboBox,
+    QDialog,
+    QDialogButtonBox,
+    QFormLayout,
     QHBoxLayout,
     QLabel,
     QPushButton,
@@ -44,10 +48,11 @@ SAMPLE_RATE = 16000  # 16 kHz mono — ideal for Whisper
 
 
 class Recorder:
-    """Records from the default mic in a background thread."""
+    """Records from the chosen (or default) mic in a background thread."""
 
-    def __init__(self, sample_rate: int = SAMPLE_RATE):
+    def __init__(self, sample_rate: int = SAMPLE_RATE, device: int | None = None):
         self.sample_rate = sample_rate
+        self.device = device  # None = system default input
         self.frames: list[np.ndarray] = []
         self.stream = None
         self.recording = False
@@ -55,12 +60,27 @@ class Recorder:
     def start(self) -> None:
         self.frames = []
         self.recording = True
-        self.stream = sd.InputStream(
-            samplerate=self.sample_rate,
-            channels=1,
-            dtype="float32",
-            callback=self._callback,
-        )
+        try:
+            self.stream = sd.InputStream(
+                samplerate=self.sample_rate,
+                channels=1,
+                dtype="float32",
+                device=self.device,
+                callback=self._callback,
+            )
+        except Exception:
+            # Some devices reject 16 kHz mono (common right after switching
+            # mics). Fall back to the device's native rate; faster-whisper
+            # resamples to 16 kHz internally when decoding the WAV.
+            info = sd.query_devices(self.device, "input")
+            self.sample_rate = int(info["default_samplerate"])
+            self.stream = sd.InputStream(
+                samplerate=self.sample_rate,
+                channels=1,
+                dtype="float32",
+                device=self.device,
+                callback=self._callback,
+            )
         self.stream.start()
 
     def _callback(self, indata, _frame_count, _time_info, _status):
@@ -86,6 +106,40 @@ DEFAULT_HOTKEY = os.environ.get("VN_LITE_HOTKEY", "<ctrl>+<alt>+m")
 DEFAULT_DEVICE = (os.environ.get("VN_LITE_DEVICE", "cpu") or "cpu").strip().lower()
 if DEFAULT_DEVICE not in {"cpu", "cuda", "auto"}:
     DEFAULT_DEVICE = "cpu"
+
+# Mouse trigger is opt-in (default empty/disabled). Accepted values map onto
+# pynput.mouse.Button members: left, middle, right, x1, x2. We accept a handful
+# of common aliases so users don't have to remember the exact pynput spelling.
+_MOUSE_BUTTON_ALIASES = {
+    "left": "left",
+    "right": "right",
+    "middle": "middle",
+    "mmb": "middle",
+    "wheel": "middle",
+    "x1": "x1",
+    "button4": "x1",
+    "mb4": "x1",
+    "back": "x1",
+    "x2": "x2",
+    "button5": "x2",
+    "mb5": "x2",
+    "forward": "x2",
+}
+
+
+def _normalize_mouse_button(raw: str) -> str:
+    """Return a pynput.mouse.Button member name, or '' if disabled/invalid."""
+    if not raw:
+        return ""
+    value = raw.strip().lower()
+    if not value:
+        return ""
+    # Tolerate "<x1>" or "button.x1" style spellings.
+    value = value.strip("<>").removeprefix("button.")
+    return _MOUSE_BUTTON_ALIASES.get(value, "")
+
+
+DEFAULT_MOUSE_HOTKEY = _normalize_mouse_button(os.environ.get("VN_LITE_MOUSE_HOTKEY", ""))
 
 
 def _read_app_version() -> str:
@@ -269,6 +323,53 @@ class HotkeyBridge(QObject):
 
     def _fire(self) -> None:
         self.triggered.emit()
+
+    def stop(self) -> None:
+        if self._listener:
+            try:
+                self._listener.stop()
+            except Exception:
+                pass
+            self._listener = None
+
+
+class MouseHotkeyBridge(QObject):
+    """Global mouse-button trigger via pynput.mouse.Listener.
+
+    button_name is a pynput.mouse.Button member name (left/middle/right/x1/x2).
+    Empty disables the bridge. Fires on press only, not release.
+    """
+
+    triggered = Signal()
+
+    def __init__(self, button_name: str):
+        super().__init__()
+        self.button_name = button_name
+        self._listener = None
+        self._button = None
+
+    def start(self) -> bool:
+        if not self.button_name:
+            return False
+        try:
+            from pynput import mouse
+        except Exception:
+            return False
+        try:
+            self._button = getattr(mouse.Button, self.button_name)
+        except AttributeError:
+            return False
+        try:
+            self._listener = mouse.Listener(on_click=self._on_click)
+            self._listener.start()
+            return True
+        except Exception:
+            self._listener = None
+            return False
+
+    def _on_click(self, _x, _y, button, pressed) -> None:
+        if pressed and button == self._button:
+            self.triggered.emit()
 
     def stop(self) -> None:
         if self._listener:
@@ -545,10 +646,66 @@ QPushButton#collapse:hover {
 """
 
 
+def _input_devices() -> list[tuple[int, str]]:
+    """Return (index, name) for every device exposing input channels."""
+    out: list[tuple[int, str]] = []
+    try:
+        for idx, dev in enumerate(sd.query_devices()):
+            if dev.get("max_input_channels", 0) > 0:
+                out.append((idx, dev["name"]))
+    except Exception:
+        pass
+    return out
+
+
+class SettingsDialog(QDialog):
+    """Minimal settings: pick the audio input device."""
+
+    def __init__(self, current_name: str, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Settings")
+        self.setObjectName("root")
+        self.setStyleSheet(parent.styleSheet() if parent else "")
+
+        self.combo = QComboBox()
+        # First entry = system default (stored as empty string).
+        self.combo.addItem("System default", "")
+        for idx, name in _input_devices():
+            self.combo.addItem(name, name)
+
+        # Restore the saved selection by name (index survives reboots poorly).
+        want = current_name or ""
+        pos = self.combo.findData(want)
+        self.combo.setCurrentIndex(pos if pos >= 0 else 0)
+
+        form = QFormLayout()
+        form.addRow("Microphone", self.combo)
+
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.Ok | QDialogButtonBox.Cancel
+        )
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(16, 16, 16, 16)
+        layout.addLayout(form)
+        layout.addWidget(buttons)
+
+    def selected_device_name(self) -> str:
+        return self.combo.currentData() or ""
+
+
 class LiteWindow(QWidget):
     _preload_done = Signal(bool, str)  # (ok, message)
 
-    def __init__(self, hotkey_combo: str, model_name: str, device_pref: str):
+    def __init__(
+        self,
+        hotkey_combo: str,
+        model_name: str,
+        device_pref: str,
+        mouse_button: str = "",
+    ):
         super().__init__()
         self.setObjectName("root")
         self.setWindowTitle("AgeniusNote Lite")
@@ -561,12 +718,20 @@ class LiteWindow(QWidget):
 
         self.model_name = model_name
         self.device_pref = (device_pref or "cpu").lower()
+        self._settings = QSettings("Agenius", "AgeniusNote Lite")
+        # Audio input device is stored by name ("" = system default).
+        self.input_device_name = self._settings.value("input_device", "", type=str)
         self.hotkey_combo = hotkey_combo
+        self.mouse_button = mouse_button
         self.recorder: Recorder | None = None
         self.recording = False
         self.worker: TranscribeWorker | None = None
         self.auto_paste = True  # auto-paste only happens on hotkey triggers
         self._target_handle: object | None = None  # captured at recording start (HWND on Windows, bundle id on macOS)
+        # Set optimistically; the bridges flip these to False on start() failure.
+        # Status text is rendered before bridges start, so these need a value.
+        self._hotkey_ok = bool(hotkey_combo)
+        self._mouse_hotkey_ok = bool(mouse_button)
 
         # Don't auto-activate when the window is shown / restacked. The flag
         # keeps the window from stealing focus from VSCode/Cursor when it
@@ -597,7 +762,7 @@ class LiteWindow(QWidget):
         # Transcript
         self.transcript = QTextEdit()
         self.transcript.setPlaceholderText(
-            f"Press {self._human_combo()} anywhere to dictate into the focused window.\n"
+            f"Press {self._trigger_label()} anywhere to dictate into the focused window.\n"
             "Or click Record to dictate into this box."
         )
 
@@ -619,6 +784,12 @@ class LiteWindow(QWidget):
         self.btn_paste_toggle.setChecked(True)
         self.btn_paste_toggle.clicked.connect(self._toggle_paste)
 
+        self.btn_settings = QPushButton("⚙")
+        self.btn_settings.setObjectName("collapse")
+        self.btn_settings.setToolTip("Settings (audio device)")
+        self.btn_settings.setFixedWidth(28)
+        self.btn_settings.clicked.connect(self._open_settings)
+
         # Collapse / expand toggle. Collapsed shows just the status line + this
         # button row, so the always-on-top window is minimally invasive.
         self.btn_collapse = QPushButton("–")
@@ -633,6 +804,7 @@ class LiteWindow(QWidget):
         btn_row.addWidget(self.btn_clear)
         btn_row.addStretch(1)
         btn_row.addWidget(self.btn_paste_toggle)
+        btn_row.addWidget(self.btn_settings)
         btn_row.addWidget(self.btn_collapse)
 
         # Layout — header strip stretches edge-to-edge, body has padding
@@ -659,11 +831,17 @@ class LiteWindow(QWidget):
         # In-window shortcut: Ctrl+Shift+R to toggle manual record while focused
         QShortcut(QKeySequence("Ctrl+Shift+R"), self, self._toggle_manual)
 
-        # Global hotkey
+        # Global keyboard hotkey
         self.hotkey = HotkeyBridge(hotkey_combo)
         self.hotkey.triggered.connect(self._toggle_hotkey)
         self._hotkey_ok = self.hotkey.start()
-        if not self._hotkey_ok:
+
+        # Optional global mouse-button trigger (off unless VN_LITE_MOUSE_HOTKEY set).
+        self.mouse_hotkey = MouseHotkeyBridge(mouse_button)
+        self.mouse_hotkey.triggered.connect(self._toggle_hotkey)
+        self._mouse_hotkey_ok = self.mouse_hotkey.start()
+
+        if not self._hotkey_ok and not self._mouse_hotkey_ok:
             self.status.setText(
                 f"Global hotkey unavailable (pynput missing?). Click Record. Model: {model_name}"
             )
@@ -703,11 +881,32 @@ class LiteWindow(QWidget):
             .replace("<space>", "Space")
         )
 
+    def _human_mouse(self) -> str:
+        labels = {
+            "left": "LMB",
+            "middle": "MMB",
+            "right": "RMB",
+            "x1": "Mouse4",
+            "x2": "Mouse5",
+        }
+        return labels.get(self.mouse_button, self.mouse_button or "")
+
+    def _trigger_label(self) -> str:
+        """Short text describing the active trigger(s) for the status bar."""
+        parts = []
+        if self._hotkey_ok:
+            parts.append(self._human_combo())
+        if self._mouse_hotkey_ok:
+            parts.append(self._human_mouse())
+        if not parts:
+            return "no trigger"
+        return " / ".join(parts)
+
     def _status_idle(self) -> str:
         dev = ""
         if _WHISPER_CACHE["device"]:
             dev = f"  ·  {_WHISPER_CACHE['device']}/{_WHISPER_CACHE['compute']}"
-        return f"Ready  ·  {self.model_name}{dev}  ·  hotkey {self._human_combo()}"
+        return f"Ready  ·  {self.model_name}{dev}  ·  trigger {self._trigger_label()}"
 
     def _set_recording_ui(self, recording: bool) -> None:
         self.recording = recording
@@ -754,9 +953,26 @@ class LiteWindow(QWidget):
                 self._target_handle = None
             self._start()
 
+    def _open_settings(self) -> None:
+        dlg = SettingsDialog(self.input_device_name, parent=self)
+        if dlg.exec() == QDialog.Accepted:
+            self.input_device_name = dlg.selected_device_name()
+            self._settings.setValue("input_device", self.input_device_name)
+            label = self.input_device_name or "System default"
+            self.status.setText(f"Mic set to: {label}")
+
+    def _resolve_input_device(self) -> int | None:
+        """Map the saved device name to a current index, or None for default."""
+        if not self.input_device_name:
+            return None
+        for idx, name in _input_devices():
+            if name == self.input_device_name:
+                return idx
+        return None  # saved device is gone; fall back to system default
+
     def _start(self) -> None:
         try:
-            self.recorder = Recorder()
+            self.recorder = Recorder(device=self._resolve_input_device())
             self.recorder.start()
             self._set_recording_ui(True)
         except Exception as exc:
@@ -857,6 +1073,7 @@ class LiteWindow(QWidget):
 
     def closeEvent(self, event) -> None:  # noqa: N802
         self.hotkey.stop()
+        self.mouse_hotkey.stop()
         super().closeEvent(event)
 
 
@@ -868,7 +1085,7 @@ def main() -> int:
     icon_path = _resource_path("assets/icon.ico")
     if icon_path.exists():
         app.setWindowIcon(QIcon(str(icon_path)))
-    win = LiteWindow(DEFAULT_HOTKEY, DEFAULT_MODEL, DEFAULT_DEVICE)
+    win = LiteWindow(DEFAULT_HOTKEY, DEFAULT_MODEL, DEFAULT_DEVICE, DEFAULT_MOUSE_HOTKEY)
     win.show()
     return app.exec()
 
